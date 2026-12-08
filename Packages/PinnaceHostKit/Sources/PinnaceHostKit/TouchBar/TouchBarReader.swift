@@ -1,43 +1,96 @@
 import AppKit
 import ApplicationServices
 import PinnaceProtocol
+import Synchronization
 import UniformTypeIdentifiers
 
 /// Reads and operates the frontmost app's Touch Bar on Macs with or without Touch Bar hardware.
 ///
 /// `DFRTouchBarSimulatorCreate` (DFRFoundation) keeps a virtual Touch Bar session alive so AppKit apps construct their
 /// `NSTouchBar` hierarchy and expose it via `AXFunctionRowTopLevelElements`.
-public final class TouchBarReader: @unchecked Sendable {
-  private let simulator: AnyObject
-  private let invalidateSimulator: @convention(c) (AnyObject) -> Void
+public final class TouchBarReader: Sendable {
+  private struct Simulator: @unchecked Sendable {
+    let object: AnyObject
+  }
 
-  public init?() {
-    guard
-      let handle = dlopen("/System/Library/PrivateFrameworks/DFRFoundation.framework/DFRFoundation", RTLD_NOW),
-      let createSymbol = dlsym(handle, "DFRTouchBarSimulatorCreate"),
-      let invalidateSymbol = dlsym(handle, "DFRTouchBarSimulatorInvalidate")
+  private typealias CreateSimulator = @Sendable @convention(c) (Int, AnyObject?, Int) -> Unmanaged<AnyObject>?
+  private typealias InvalidateSimulator = @Sendable @convention(c) (AnyObject) -> Void
+
+  // Keep the successful dlopen alive for the process, not one loader reference per display session.
+  private static let functions: (create: CreateSimulator, invalidate: InvalidateSimulator)? = {
+    guard let handle = dlopen("/System/Library/PrivateFrameworks/DFRFoundation.framework/DFRFoundation", RTLD_NOW)
     else { return nil }
-    let create = unsafeBitCast(
-      createSymbol, to: (@convention(c) (Int, AnyObject?, Int) -> Unmanaged<AnyObject>?).self
-    )
-    guard let simulator = create(3, nil, 3)?.takeUnretainedValue() else { return nil }
-    self.simulator = simulator
-    invalidateSimulator = unsafeBitCast(invalidateSymbol, to: (@convention(c) (AnyObject) -> Void).self)
+    guard let create = dlsym(handle, "DFRTouchBarSimulatorCreate"),
+          let invalidate = dlsym(handle, "DFRTouchBarSimulatorInvalidate")
+    else {
+      dlclose(handle)
+      return nil
+    }
+    return (unsafeBitCast(create, to: CreateSimulator.self), unsafeBitCast(invalidate, to: InvalidateSimulator.self))
+  }()
+
+  private let simulator: Mutex<Simulator?>
+  private let invalidateSimulator: @Sendable (AnyObject) -> Void
+  private let readAttribute: @Sendable (AXUIElement, String) -> (AXError, CFTypeRef?)
+
+  public convenience init?() {
+    guard let functions = Self.functions,
+          let simulator = functions.create(3, nil, 3)?.takeUnretainedValue()
+    else { return nil }
+    self.init(simulator: simulator, invalidate: functions.invalidate)
+  }
+
+  init(
+    simulator: AnyObject, invalidate: @escaping @Sendable (AnyObject) -> Void,
+    readAttribute: @escaping @Sendable (AXUIElement, String) -> (AXError, CFTypeRef?) = { element, name in
+      var raw: CFTypeRef?
+      let error = AXUIElementCopyAttributeValue(element, name as CFString, &raw)
+      return (error, raw)
+    }
+  ) {
+    self.simulator = Mutex(Simulator(object: simulator))
+    invalidateSimulator = invalidate
+    self.readAttribute = readAttribute
   }
 
   deinit {
-    invalidateSimulator(simulator)
+    invalidate()
+  }
+
+  /// Ends the simulator session even if an outstanding AX request still retains this reader.
+  public func invalidate() {
+    let previous = simulator.withLock { current in
+      let previous = current
+      current = nil
+      return previous
+    }
+    if let previous { invalidateSimulator(previous.object) }
+  }
+
+  fileprivate var isReading: Bool {
+    !Task.isCancelled && simulator.withLock { $0 != nil }
+  }
+
+  // Never hold the simulator lock across AX IPC; teardown must not wait for an unresponsive guest.
+  fileprivate func read(_ element: AXUIElement, _ name: String) -> (AXError, CFTypeRef?) {
+    guard isReading else { return (.noValue, nil) }
+    return readAttribute(element, name)
   }
 
   /// Reads the active Touch Bar of `processIdentifier` as semantic, left-to-right `TouchBarItem`s.
   @concurrent
   public func items(of processIdentifier: pid_t) async throws(TouchBarReadError) -> [TouchBarItem] {
-    guard let root = AXUIElement.guestApplication(processIdentifier) else { return [] }
-    var raw: CFTypeRef?
-    let error = AXUIElementCopyAttributeValue(root, "AXFunctionRowTopLevelElements" as CFString, &raw)
+    guard isReading, let root = AXUIElement.guestApplication(processIdentifier, timeout: 1) else { return [] }
+    return try items(from: root)
+  }
+
+  func items(from root: AXUIElement) throws(TouchBarReadError) -> [TouchBarItem] {
+    let (error, raw) = read(root, "AXFunctionRowTopLevelElements")
+    guard isReading else { return [] }
     switch error {
     case .success:
-      return extractBars(from: raw as? [AXUIElement] ?? [])
+      let items = extractBars(from: (raw as? [AXUIElement] ?? []).map { TouchBarElement(raw: $0, reader: self) })
+      return isReading ? items : []
     case .noValue, .attributeUnsupported:
       return []
     case .apiDisabled:
@@ -51,7 +104,8 @@ public final class TouchBarReader: @unchecked Sendable {
   @concurrent
   public func press(_ path: [Int], in processIdentifier: pid_t) async throws(TouchBarReadError) {
     let target = try element(at: path, in: processIdentifier)
-    let result = AXUIElementPerformAction(target, kAXPressAction as CFString)
+    guard isReading else { return }
+    let result = AXUIElementPerformAction(target.raw, kAXPressAction as CFString)
     guard result == .success else { throw result == .apiDisabled ? .notTrusted : .accessibility(result) }
   }
 
@@ -62,7 +116,8 @@ public final class TouchBarReader: @unchecked Sendable {
     let minVal = (target.value(kAXMinValueAttribute) as? NSNumber)?.doubleValue ?? 0
     let maxVal = (target.value(kAXMaxValueAttribute) as? NSNumber)?.doubleValue ?? 1
     let mapped = minVal + min(max(value, 0), 1) * (maxVal - minVal)
-    let result = target.set(kAXValueAttribute, NSNumber(value: mapped))
+    guard isReading else { return }
+    let result = target.raw.set(kAXValueAttribute, NSNumber(value: mapped))
     guard result == .success else { throw result == .apiDisabled ? .notTrusted : .accessibility(result) }
   }
 
@@ -71,13 +126,15 @@ public final class TouchBarReader: @unchecked Sendable {
   public func selectedTabPreview(
     of processIdentifier: pid_t, in items: [TouchBarItem]
   ) async -> (title: String, jpeg: Data)? {
-    guard CGPreflightScreenCaptureAccess(),
+    guard isReading, CGPreflightScreenCaptureAccess(),
           let title = items.selectedTabScrubberTitle,
-          let window = AXUIElement.guestApplication(processIdentifier)?.element(kAXFocusedWindowAttribute),
+          let root = AXUIElement.guestApplication(processIdentifier, timeout: 1),
+          let window = TouchBarElement(raw: root, reader: self).element(kAXFocusedWindowAttribute),
           var windowID = window.windowID,
           let windowFrame = window.frame,
           let page = window.pageViewport(depth: 8),
           let pageFrame = page.frame?.offsetBy(dx: -windowFrame.minX, dy: -windowFrame.minY),
+          isReading,
           let source = (CGSHWCaptureWindowList(CGSMainConnectionID(), &windowID, 1, captureOptions)?.takeRetainedValue()
             as? [CGImage])?.first
     else { return nil }
@@ -89,24 +146,25 @@ public final class TouchBarReader: @unchecked Sendable {
     let cropped = source.cropping(to: CGRect(
       x: crop.minX * scale, y: crop.minY * scale, width: crop.width * scale, height: crop.height * scale
     ))
-    guard let jpeg = cropped?.resized(width: 288, height: 180)?.encoded(as: .jpeg, quality: 0.6) else { return nil }
+    guard isReading, let jpeg = cropped?.resized(width: 288, height: 180)?.encoded(as: .jpeg, quality: 0.6)
+    else { return nil }
     return (title, jpeg)
   }
 
-  private func element(at path: [Int], in processIdentifier: pid_t) throws(TouchBarReadError) -> AXUIElement {
-    guard !path.isEmpty, let root = AXUIElement.guestApplication(processIdentifier) else { throw .itemNotFound }
-    var raw: CFTypeRef?
-    let error = AXUIElementCopyAttributeValue(root, "AXFunctionRowTopLevelElements" as CFString, &raw)
+  private func element(at path: [Int], in processIdentifier: pid_t) throws(TouchBarReadError) -> TouchBarElement {
+    guard isReading, !path.isEmpty, let root = AXUIElement.guestApplication(processIdentifier, timeout: 1)
+    else { throw .itemNotFound }
+    let (error, raw) = read(root, "AXFunctionRowTopLevelElements")
     guard error == .success else { throw error == .apiDisabled ? .notTrusted : .accessibility(error) }
-    var children = raw as? [AXUIElement] ?? []
-    var current: AXUIElement?
+    var children = (raw as? [AXUIElement] ?? []).map { TouchBarElement(raw: $0, reader: self) }
+    var current: TouchBarElement?
     for index in path {
-      guard children.indices.contains(index) else { throw .itemNotFound }
+      guard isReading, children.indices.contains(index) else { throw .itemNotFound }
       let next = children[index]
       current = next
-      children = next.value(kAXChildrenAttribute) as? [AXUIElement] ?? []
+      children = next.children
     }
-    guard let current else { throw .itemNotFound }
+    guard isReading, let current else { throw .itemNotFound }
     return current
   }
 }
@@ -136,8 +194,10 @@ public enum TouchBarReadError: Error, CustomStringConvertible {
 
 // MARK: - Bar & Item Extraction
 
-private func extractBars(from rawBars: [AXUIElement]) -> [TouchBarItem] {
-  let candidates = rawBars.enumerated().compactMap { index, bar -> (index: Int, bar: AXUIElement, children: [(Int, AXUIElement)])? in
+private func extractBars(from rawBars: [TouchBarElement]) -> [TouchBarItem] {
+  let candidates = rawBars.enumerated().compactMap {
+    index, bar -> (index: Int, bar: TouchBarElement, children: [(Int, TouchBarElement)])? in
+    guard bar.reader.isReading else { return nil }
     let children = bar.filteredChildren
     // Skip empty bars and IME-only candidate popovers (which hold only Dismiss Popover once candidates are stripped).
     guard !children.isEmpty, !children.allSatisfy({ $0.1.isDismissPopoverButton }) else { return nil }
@@ -147,7 +207,7 @@ private func extractBars(from rawBars: [AXUIElement]) -> [TouchBarItem] {
 
   // When a Touch Bar popover (e.g. Color Picker) is open, show only the topmost popover bar so main-bar items don't
   // mix into it; pressing its `xmark` dismiss button returns to the underlying bar.
-  let activeBars: [(index: Int, bar: AXUIElement, children: [(Int, AXUIElement)])]
+  let activeBars: [(index: Int, bar: TouchBarElement, children: [(Int, TouchBarElement)])]
   if let topmostPopover = candidates.last(where: { $0.bar.isPopoverBar(filteredChildren: $0.children) }) {
     activeBars = [topmostPopover]
   } else {
@@ -159,13 +219,14 @@ private func extractBars(from rawBars: [AXUIElement]) -> [TouchBarItem] {
   }
 }
 
-private func extractItems(from indexedChildren: [(Int, AXUIElement)], path: [Int]) -> [TouchBarItem] {
+private func extractItems(from indexedChildren: [(Int, TouchBarElement)], path: [Int]) -> [TouchBarItem] {
   let ordered = indexedChildren.sorted {
     ($0.1.frame?.minX ?? .greatestFiniteMagnitude, $0.0) < ($1.1.frame?.minX ?? .greatestFiniteMagnitude, $1.0)
   }
 
   var result: [TouchBarItem] = []
   for (rawIndex, child) in ordered {
+    guard child.reader.isReading else { return [] }
     let childPath = path + [rawIndex]
     let role = child.string(kAXRoleAttribute) ?? ""
 
@@ -212,7 +273,7 @@ private func extractItems(from indexedChildren: [(Int, AXUIElement)], path: [Int
 /// Merges `NSSegmentedControl` or tightly coupled adjacent buttons (`gap <= 4pt`) into a single `.buttons` cluster,
 /// while keeping wide layout `AXGroup` containers as separate items.
 private func mergedSegmentCluster(
-  _ items: [TouchBarItem], containerRole: String, nested: [(Int, AXUIElement)]
+  _ items: [TouchBarItem], containerRole: String, nested: [(Int, TouchBarElement)]
 ) -> [TouchBarButton]? {
   guard items.count >= 2 else { return nil }
   var buttons: [TouchBarButton] = []
@@ -238,7 +299,7 @@ private func mergedSegmentCluster(
 
 // MARK: - Control Builders
 
-private func makeButton(from element: AXUIElement, path: [Int], isColorSwatch: Bool) -> TouchBarButton? {
+private func makeButton(from element: TouchBarElement, path: [Int], isColorSwatch: Bool) -> TouchBarButton? {
   guard element.actions.contains(kAXPressAction) else { return nil }
 
   let role = element.string(kAXRoleAttribute) ?? ""
@@ -270,7 +331,7 @@ private func makeButton(from element: AXUIElement, path: [Int], isColorSwatch: B
     )
   }
 
-  let children = element.value(kAXChildrenAttribute) as? [AXUIElement] ?? []
+  let children = element.children
 
   // Standalone `AXColorWell` or `_NSTouchBarColorPickerDoubleTapButton` wrapping an `AXColorWell`.
   if let well = (role == "AXColorWell" ? element : children.first { $0.string(kAXRoleAttribute) == "AXColorWell" }),
@@ -308,7 +369,7 @@ private func makeButton(from element: AXUIElement, path: [Int], isColorSwatch: B
   return TouchBarButton(path: path, title: title, symbol: symbol, isEnabled: isEnabled, isSelected: isSelected)
 }
 
-private func makeSlider(from element: AXUIElement, path: [Int]) -> TouchBarSlider? {
+private func makeSlider(from element: TouchBarElement, path: [Int]) -> TouchBarSlider? {
   let isEnabled = element.value(kAXEnabledAttribute) as? Bool ?? true
   let minVal = (element.value(kAXMinValueAttribute) as? NSNumber)?.doubleValue ?? 0
   let maxVal = (element.value(kAXMaxValueAttribute) as? NSNumber)?.doubleValue ?? 1
@@ -394,7 +455,39 @@ extension [TouchBarItem] {
   }
 }
 
-extension AXUIElement {
+/// A scoped AX element: every IPC, including reads of children and frame components, checks the reader's lifetime.
+private struct TouchBarElement: Equatable {
+  let raw: AXUIElement
+  let reader: TouchBarReader
+
+  static func == (lhs: Self, rhs: Self) -> Bool { CFEqual(lhs.raw, rhs.raw) }
+
+  func value(_ name: String) -> CFTypeRef? {
+    let (error, value) = reader.read(raw, name)
+    return error == .success ? value : nil
+  }
+
+  func element(_ name: String) -> Self? {
+    guard let value = value(name), CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+    return Self(raw: value as! AXUIElement, reader: reader)
+  }
+
+  var children: [Self] {
+    (value(kAXChildrenAttribute) as? [AXUIElement] ?? []).map { Self(raw: $0, reader: reader) }
+  }
+
+  var actions: [String] { reader.isReading ? raw.actions : [] }
+  var windowID: CGWindowID? { reader.isReading ? raw.windowID : nil }
+
+  var frame: CGRect? {
+    guard let position = value(kAXPositionAttribute), let size = value(kAXSizeAttribute) else { return nil }
+    var origin = CGPoint.zero
+    var extent = CGSize.zero
+    guard AXValueGetValue(position as! AXValue, .cgPoint, &origin),
+          AXValueGetValue(size as! AXValue, .cgSize, &extent) else { return nil }
+    return CGRect(origin: origin, size: extent)
+  }
+
   fileprivate func string(_ attribute: String) -> String? {
     value(attribute) as? String
   }
@@ -409,22 +502,22 @@ extension AXUIElement {
   }
 
   /// Raw-indexed children without AppKit's text-input candidate bar or emoji picker items.
-  fileprivate var filteredChildren: [(Int, AXUIElement)] {
-    let children = value(kAXChildrenAttribute) as? [AXUIElement] ?? []
+  fileprivate var filteredChildren: [(Int, Self)] {
+    let children = children
     let candidateBar = children.filter(\.isCandidateBarTriangle).flatMap { triangle in
-      triangle.element(kAXParentAttribute)?.value(kAXChildrenAttribute) as? [AXUIElement] ?? []
+      triangle.element(kAXParentAttribute)?.children ?? []
     }
     return children.enumerated().filter { _, element in
       !candidateBar.contains(element) && !element.isTextInputItem
     }
   }
 
-  fileprivate func isPopoverBar(filteredChildren: [(Int, AXUIElement)]) -> Bool {
+  fileprivate func isPopoverBar(filteredChildren: [(Int, Self)]) -> Bool {
     if string(kAXRoleAttribute) == "AXPopover" { return true }
     return filteredChildren.contains { _, child in
       if child.isDismissPopoverButton || child.isColorModeSwitcher { return true }
       guard child.string(kAXRoleAttribute) == kAXGroupRole else { return false }
-      let nested = child.value(kAXChildrenAttribute) as? [AXUIElement] ?? []
+      let nested = child.children
       return nested.contains { $0.isDismissPopoverButton || $0.isColorModeSwitcher }
     }
   }
@@ -452,8 +545,9 @@ extension AXUIElement {
       || nonEmptyString(kAXTitleAttribute).map(switchColorModeTitles.contains) ?? false
   }
 
-  fileprivate func pageViewport(depth: Int) -> AXUIElement? {
-    let children = value(kAXChildrenAttribute) as? [AXUIElement] ?? []
+  fileprivate func pageViewport(depth: Int) -> Self? {
+    guard reader.isReading else { return nil }
+    let children = children
     if children.contains(where: { $0.string(kAXRoleAttribute) == "AXWebArea" }) { return self }
     guard depth > 0 else { return nil }
     return children.firstNonNil { $0.pageViewport(depth: depth - 1) }

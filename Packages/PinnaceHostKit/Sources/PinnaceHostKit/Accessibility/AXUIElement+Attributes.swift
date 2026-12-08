@@ -7,8 +7,11 @@ import Darwin
 extension AXUIElement {
   /// Root Accessibility element of a targetable guest app; `nil` for the host process itself, whose AX calls bypass
   /// Mach IPC and would execute inside `AppKit` on the caller's background thread.
-  static func guestApplication(_ pid: pid_t) -> AXUIElement? {
-    TargetApp.allows(pid: pid) ? AXUIElementCreateApplication(pid) : nil
+  static func guestApplication(_ pid: pid_t, timeout: Float? = nil) -> AXUIElement? {
+    guard TargetApp.allows(pid: pid) else { return nil }
+    let app = AXUIElementCreateApplication(pid)
+    if let timeout { AXUIElementSetMessagingTimeout(app, timeout) }
+    return app
   }
 
   /// Whether this element belongs to a guest process rather than the host itself (local check, zero IPC).

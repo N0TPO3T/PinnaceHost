@@ -40,6 +40,7 @@ final class HostModel {
   private var stageMaking: Task<Void, Never>?
   /// Sessions waiting for `stage`, which leave the set if their phone goes meanwhile.
   private var startingSessions: Set<UUID> = []
+  private var isQuitting = false
   /// The sessions showing `stage`, with their device's key and name, empty when the Mac doesn't know it: the phones word
   /// that themselves.
   private var viewers: [UUID: (key: String, name: String)] = [:]
@@ -64,6 +65,7 @@ final class HostModel {
   @ObservationIgnored private var keyboardLayout: KeyboardLayoutHold?
   @ObservationIgnored private var dock: DockHold?
   @ObservationIgnored private var focusWatcher: FocusWatcher?
+  @ObservationIgnored private var frontAppWatchers: [Task<Void, Never>] = []
   private var relayServer: RelayServer?
   @ObservationIgnored private var afarResponder: AfarResponder?
   /// Connecting from afar on the same iCloud account via CloudKit + silent APNs pushes; nil in builds without iCloud.
@@ -148,43 +150,67 @@ final class HostModel {
         relayServer?.broadcast(.screenUnlocked)
       }
     }
-    // A cold-launched app comes forward before its menus can be read, so its finished launch is read again.
-    [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didLaunchApplicationNotification].forEach { name in
-      Task {
-        for await _ in NSWorkspace.shared.notificationCenter.notifications(named: name) {
-          await frontApp.followFrontmostApp()
-        }
-      }
-    }
-    focusWatcher = FocusWatcher { [weak self] event in
-      guard let self else { return }
-      switch event {
-      case .window:
-        Task { await self.windows.focusChanged() }
-        frontApp.scheduleTouchBarSync(delay: .milliseconds(120), capturePreview: true)
-      case .title:
-        frontApp.scheduleTouchBarSync(delay: .milliseconds(300), capturePreview: true)
-      case .focus:
-        frontApp.followFocus()
-        frontApp.scheduleTouchBarSync(delay: .milliseconds(90))
-      case .uiChanged:
-        windows.scheduleControlsSync()
-        frontApp.scheduleTouchBarSync(delay: .milliseconds(90))
-      case .text(let element):
-        frontApp.textChanged(in: element)
-      }
-    }
     // Quitting takes the stage with it, and the windows on it would land wherever macOS puts them, the Mac left
     // unlocked and its pointer on a display gone: the sessions end as if their phones had left.
     HostAppDelegate.beforeQuit = { [weak self] in
       guard let self else { return }
-      for id in viewers.keys { await endSession(id: id) }
+      isQuitting = true
+      startingSessions.removeAll()
+      while let id = viewers.keys.first { await endSession(id: id) }
+      if let making = stageMaking { await making.value }
+      discardUnshownStage()
+      stopSessionWatchers()
     }
+  }
+
+  private func startSessionWatchers() {
+    frontApp.setActive(true)
+    if frontAppWatchers.isEmpty {
+      // A cold-launched app comes forward before its menus can be read, so its finished launch is read again.
+      let names = [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didLaunchApplicationNotification]
+      frontAppWatchers = names.map { name in
+        Task { [weak self] in
+          for await _ in NSWorkspace.shared.notificationCenter.notifications(named: name) {
+            guard !Task.isCancelled else { return }
+            await self?.frontApp.followFrontmostApp()
+          }
+        }
+      }
+    }
+    if focusWatcher == nil {
+      focusWatcher = FocusWatcher { [weak self] event in
+        guard let self else { return }
+        switch event {
+        case .window:
+          Task { await self.windows.focusChanged() }
+          frontApp.scheduleTouchBarSync(delay: .milliseconds(120), capturePreview: true)
+        case .title:
+          frontApp.scheduleTouchBarSync(delay: .milliseconds(300), capturePreview: true)
+        case .focus:
+          frontApp.followFocus()
+          frontApp.scheduleTouchBarSync(delay: .milliseconds(90))
+        case .uiChanged:
+          windows.scheduleControlsSync()
+          frontApp.scheduleTouchBarSync(delay: .milliseconds(90))
+        case .text(let element):
+          frontApp.textChanged(in: element)
+        }
+      }
+    }
+  }
+
+  private func stopSessionWatchers() {
+    focusWatcher?.stop()
+    focusWatcher = nil
+    frontAppWatchers.forEach { $0.cancel() }
+    frontAppWatchers.removeAll()
+    frontApp.setActive(false)
   }
 
   /// Shows session `id` the stage, making it first, or reusing the display a session left a moment ago, and blacks the
   /// Mac's displays out. With `.control` the session operates the Mac from now on, and the one that did watches.
   func beginSession(id: UUID, options: SessionOptions, role: SessionRole, key: String) async throws -> RelayServer.SessionStart {
+    guard !isQuitting else { throw CancellationError() }
     guard CGPreflightScreenCaptureAccess() else { throw HostFailure.screenRecording }
     spareRelease?.cancel()
     var activity: IOPMAssertionID = 0
@@ -214,23 +240,21 @@ final class HostModel {
       stageMaking = making
       await making.value
     }
-    guard let stage else { throw HostFailure.virtualDisplay }
     // The session ended while the stage was made, and `endSession` found nothing to end: left in, the stage would keep
     // the privacy screen up for good, if no other session shows it.
-    guard startingSessions.contains(id) else {
-      if viewers.isEmpty, startingSessions.isEmpty {
-        self.stage = nil
-        keepSpare(stage)
-        applyPrivacyScreen()
-      }
+    guard !isQuitting, startingSessions.contains(id) else {
+      startingSessions.remove(id)
+      discardUnshownStage()
       throw CancellationError()
     }
+    guard let stage else { throw HostFailure.virtualDisplay }
     if viewers.isEmpty {
       pointerHome = CGEvent(source: nil)?.location
       relocks = ScreenLock.isLocked
     }
     viewers[id] = (key, trust?.displayName(for: key, fallback: "") ?? "")
     activeSessionCount = viewers.count
+    startSessionWatchers()
     // Told to the others now, and to this one with `sessionReady`.
     if role == .control { takeControl(for: id) }
     applyPrivacyScreen()
@@ -239,6 +263,13 @@ final class HostModel {
       highDynamicRange: stage.highDynamicRange, controller: controller(seenBy: id), showsWindow: windows.showsWindow,
       closeButton: windows.closeButton
     )
+  }
+
+  private func discardUnshownStage() {
+    guard viewers.isEmpty, startingSessions.isEmpty, let stage else { return }
+    self.stage = nil
+    keepSpare(stage)
+    applyPrivacyScreen()
   }
 
   /// Makes session `id` the one operating the Mac, and tells every session.
@@ -297,6 +328,7 @@ final class HostModel {
       return
     }
     activeSessionCount = viewers.count
+    if viewers.isEmpty { stopSessionWatchers() }
     if controller == id {
       controller = nil
       pendingResize = nil

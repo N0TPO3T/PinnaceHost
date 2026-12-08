@@ -8,8 +8,10 @@ private let log = Logger.host("FrontAppFeed")
 
 /// What follows the frontmost app to the phones: its menu bar, its Touch Bar, and the text input focus is in.
 final class FrontAppFeed {
-  /// Nil when this macOS has no Touch Bar simulator to start.
-  private let touchBarReader = TouchBarReader()
+  /// Nil while idle or when this macOS has no Touch Bar simulator.
+  private var touchBarReader: TouchBarReader?
+  private var isActive = false
+  private var generation = 0
   private let menuReader = MenuBarReader()
   /// The stage's area, while there is a stage; only an input on it is told to the phone.
   private let stageArea: () -> CGRect?
@@ -47,10 +49,39 @@ final class FrontAppFeed {
     self.tellController = tellController
   }
 
+  func setActive(_ active: Bool) {
+    guard isActive != active else { return }
+    isActive = active
+    generation &+= 1
+    if active {
+      touchBarReader = TouchBarReader()
+    } else {
+      touchBarSync?.cancel()
+      touchBarSync = nil
+      focusFollow?.cancel()
+      focusFollow = nil
+      caretFollow?.cancel()
+      caretFollow = nil
+      touchBarReader?.invalidate()
+      touchBarReader = nil
+      target = nil
+      lastSentTouchBar = nil
+      focusedText = nil
+      focusedTextLocation = nil
+      tabPreviews.removeAll()
+    }
+  }
+
+  private func isCurrent(_ generation: Int) -> Bool {
+    !Task.isCancelled && hasSessions() && self.generation == generation
+  }
+
   /// Answers `fetchTouchBar` with the frontmost app's Touch Bar and every tab preview kept for it.
   func fetchTouchBar(reply: Reply) async {
-    guard let app = target ?? TargetApp.frontmost else { return }
+    guard hasSessions(), let app = target ?? TargetApp.frontmost else { return }
+    let generation = self.generation
     let snapshot = await touchBar(of: app, withEveryPreview: true, capturePreview: true)
+    guard isCurrent(generation) else { return }
     lastSentTouchBar = (app.processIdentifier, snapshot.items)
     reply(.touchBar(pid: app.processIdentifier, items: snapshot.items))
     snapshot.previews.forEach(reply.blob)
@@ -59,14 +90,20 @@ final class FrontAppFeed {
   /// Presses the Touch Bar item at `path`, replies fast (~35ms) for snappy toggle/popover feedback, then schedules a
   /// settle check (220ms) for animated transitions and tab previews.
   func pressTouchBarItem(at path: [Int], in processIdentifier: pid_t, reply: Reply) async {
-    guard let touchBarReader, let app = NSRunningApplication(processIdentifier: processIdentifier) else { return }
+    guard hasSessions(), let touchBarReader,
+          let app = NSRunningApplication(processIdentifier: processIdentifier) else { return }
+    let generation = self.generation
     do throws(TouchBarReadError) {
       try await touchBarReader.press(path, in: processIdentifier)
     } catch {
+      guard isCurrent(generation) else { return }
       return reply(.touchBarFailed(failure: Failure(error)))
     }
+    guard isCurrent(generation) else { return }
     try? await Task.sleep(for: .milliseconds(35))
+    guard isCurrent(generation) else { return }
     let snapshot = await touchBar(of: app, withEveryPreview: false, capturePreview: false)
+    guard isCurrent(generation) else { return }
     lastSentTouchBar = (app.processIdentifier, snapshot.items)
     reply(.touchBar(pid: app.processIdentifier, items: snapshot.items))
     scheduleTouchBarSync(delay: .milliseconds(220), capturePreview: true)
@@ -74,12 +111,16 @@ final class FrontAppFeed {
 
   /// Sets the normalized `0...1` value of a Touch Bar slider at `path`, then coalesces a state sync.
   func setTouchBarValue(_ value: Double, at path: [Int], in processIdentifier: pid_t, reply: Reply) async {
-    guard let touchBarReader, NSRunningApplication(processIdentifier: processIdentifier) != nil else { return }
+    guard hasSessions(), let touchBarReader, NSRunningApplication(processIdentifier: processIdentifier) != nil
+    else { return }
+    let generation = self.generation
     do throws(TouchBarReadError) {
       try await touchBarReader.setValue(value, at: path, in: processIdentifier)
     } catch {
+      guard isCurrent(generation) else { return }
       return reply(.touchBarFailed(failure: Failure(error)))
     }
+    guard isCurrent(generation) else { return }
     scheduleTouchBarSync(delay: .milliseconds(90), capturePreview: false)
   }
 
@@ -91,6 +132,7 @@ final class FrontAppFeed {
   /// The text or value of `element` changed: follow the caret if typing in `focusedText`, otherwise sync Touch Bar state
   /// (e.g. a segment, checkbox, color well, or slider value changed in the app).
   func textChanged(in element: AXUIElement) {
+    guard hasSessions() else { return }
     if let focusedText, CFEqual(focusedText.element, element) {
       followCaret()
     } else {
@@ -100,37 +142,46 @@ final class FrontAppFeed {
 
   /// Answers the phone's menu requests. Presses reply only when they fail.
   func menuResponse(to request: ControlRequest) async -> ControlResponse? {
+    guard hasSessions() else { return nil }
+    let generation = self.generation
     do throws(MenuBarError) {
       switch request {
       case .fetchMenuBar:
         guard let app = target ?? TargetApp.frontmost else { return nil }
-        return .menuBar(try await menuBar(of: app))
+        let bar = try await menuBar(of: app)
+        return isCurrent(generation) ? .menuBar(bar) : nil
       case .fetchMenu(let processIdentifier, let index):
         let items = try await menuReader.items(ofMenu: index, in: processIdentifier)
+        guard isCurrent(generation) else { return nil }
         return .menu(pid: processIdentifier, index: index, items: items)
       case .pressMenuItem(let processIdentifier, let path):
         try await menuReader.press(path, in: processIdentifier)
+        guard isCurrent(generation) else { return nil }
         scheduleTouchBarSync(delay: .milliseconds(120), capturePreview: true)
         return nil
       default:
         return nil
       }
     } catch {
+      guard isCurrent(generation) else { return nil }
       return .menuFailed(failure: Failure(error))
     }
   }
 
   func followFrontmostApp() async {
-    guard let app = TargetApp.frontmost else { return }
+    guard hasSessions(), !Task.isCancelled, let app = TargetApp.frontmost else { return }
+    let generation = self.generation
     target = app
     touchBarSync?.cancel()
     try? await Task.sleep(for: .milliseconds(80))
-    guard target == app else { return }
+    guard isCurrent(generation), target == app else { return }
     touchBarSync?.cancel()
     let menuBar = (try? await menuBar(of: app))
       ?? MenuBar(pid: app.processIdentifier, appName: app.localizedName, titles: [])
+    guard isCurrent(generation), target == app else { return }
     broadcast(.menuBar(menuBar))
     let snapshot = await touchBar(of: app, withEveryPreview: true, capturePreview: false)
+    guard isCurrent(generation), target == app else { return }
     lastSentTouchBar = (app.processIdentifier, snapshot.items)
     broadcast(.touchBar(pid: app.processIdentifier, items: snapshot.items))
     snapshot.previews.forEach(broadcast.blob)
@@ -144,10 +195,10 @@ final class FrontAppFeed {
     touchBarSync?.cancel()
     touchBarSync = Task {
       try? await Task.sleep(for: delay)
-      guard !Task.isCancelled, let app = TargetApp.frontmost else { return }
+      guard !Task.isCancelled, hasSessions(), let app = TargetApp.frontmost else { return }
       target = app
       let snapshot = await touchBar(of: app, withEveryPreview: false, capturePreview: capturePreview)
-      guard !Task.isCancelled else { return }
+      guard !Task.isCancelled, hasSessions() else { return }
       let changed = lastSentTouchBar?.pid != app.processIdentifier || lastSentTouchBar?.items != snapshot.items
       if changed {
         lastSentTouchBar = (app.processIdentifier, snapshot.items)
@@ -160,8 +211,12 @@ final class FrontAppFeed {
   private func touchBar(
     of app: NSRunningApplication, withEveryPreview: Bool, capturePreview: Bool
   ) async -> (items: [TouchBarItem], previews: [Blob]) {
+    let generation = self.generation
+    guard isCurrent(generation) else { return ([], []) }
     let items = await readTouchBar(of: app)
+    guard isCurrent(generation) else { return ([], []) }
     let captured = capturePreview ? await touchBarReader?.selectedTabPreview(of: app.processIdentifier, in: items) : nil
+    guard isCurrent(generation) else { return ([], []) }
     let titles = items.tabScrubberTitles
     if tabPreviews.count > 100 { tabPreviews = tabPreviews.filter { titles.contains($0.key) } }
     if let captured { tabPreviews[captured.title] = captured.jpeg }
@@ -191,15 +246,17 @@ final class FrontAppFeed {
 
   /// Sends the operating phone the text input focus moved into once focus settles, or nil when it left one.
   func followFocus() {
+    guard hasSessions() else { return }
     focusFollow?.cancel()
     focusFollow = Task {
       try? await Task.sleep(for: .milliseconds(150))
-      guard !Task.isCancelled else { return }
+      guard !Task.isCancelled, hasSessions() else { return }
       let text = await FocusedText.current()
-      guard !Task.isCancelled else { return }
+      guard !Task.isCancelled, hasSessions() else { return }
+      let location = await text?.locate()
+      guard !Task.isCancelled, hasSessions() else { return }
       focusedText = text
-      focusedTextLocation = await text?.locate()
-      guard !Task.isCancelled else { return }
+      focusedTextLocation = location
       tellController(.textInputFocus(state: focusedTextLocation.flatMap(state(of:))))
     }
   }
@@ -209,7 +266,8 @@ final class FrontAppFeed {
     caretFollow?.cancel()
     caretFollow = Task {
       try? await Task.sleep(for: .milliseconds(30))
-      guard !Task.isCancelled, let location = await focusedText?.locate(), !Task.isCancelled else { return }
+      guard !Task.isCancelled, hasSessions(), let location = await focusedText?.locate(),
+            !Task.isCancelled, hasSessions() else { return }
       guard location != focusedTextLocation else { return }
       focusedTextLocation = location
       guard let state = state(of: location) else { return }
